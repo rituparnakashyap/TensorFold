@@ -182,14 +182,133 @@ pub const Plan = struct {
         return if (m > at and m >= r.min and p.keeps(m)) m else null;
     }
 
-    /// TF_DSV41_SESSION_MARKS=0 in pieces: no marks, but a final save inside an image (vetoed by `keeps`) becomes
-    /// the one cut, moved before its image as `setMarks` moves it.
+    /// Appends a grid-aligned pre-image cut at `text_end` into `cuts[0..n_cuts]` (returning the new length)
+    /// when `pre` is past `at`, at least `r.min`, strictly before `limit` (if any), outside `spans`, and not
+    /// within `r.gap` after an already-kept earlier cut (`x < pre and pre - x < r.gap`).
+    pub fn appendPreImageCut(
+        cuts: []u64,
+        n_cuts: usize,
+        text_end: u64,
+        at: u64,
+        limit: ?u64,
+        spans: []const [2]u64,
+        r: marks.Rules,
+    ) usize {
+        const pre = text_end / r.grid * r.grid;
+        if (pre <= at or pre < r.min or insideOf(spans, pre) != null) return n_cuts;
+        if (at > 0 and pre - at < r.gap) return n_cuts;
+        if (limit) |lim| if (pre >= lim) return n_cuts;
+        for (cuts[0..n_cuts]) |x| {
+            if (x == pre) return n_cuts;
+            if (x < pre and pre - x < r.gap) return n_cuts;
+        }
+        if (n_cuts >= cuts.len) return n_cuts;
+        cuts[n_cuts] = pre;
+        return n_cuts + 1;
+    }
+
+    pub const WholePrefillCuts = struct {
+        kept: usize,
+        saved_final: bool,
+    };
+
+    fn savePointFor(n: u64, at: u64, r: marks.Rules) ?u64 {
+        const s = if (n > 0) (n - 1) / r.grid * r.grid else 0;
+        return if (s > at and s >= r.min) s else null;
+    }
+
+    /// Pure whole-prefill cut planner matching `target.zig`: computes `save_at`, runs `marks.plan` when
+    /// `session_marks` is enabled, merges/moves cuts via `mergeCuts` (including `appendPreImageCut` for
+    /// content-keyed image prompts), and reports both `kept` and `saved_final`.
+    pub fn planWholePrefillCuts(
+        has_sessions: bool,
+        session_marks: bool,
+        has_images: bool,
+        text_fallback: bool,
+        n: u64,
+        at: u64,
+        prefill_end: u64,
+        text_end: u64,
+        spans: []const [2]u64,
+        hints: marks.Hints,
+        r: marks.Rules,
+        out: *[marks.max_cuts]u64,
+    ) WholePrefillCuts {
+        if (!has_sessions) return .{ .kept = 0, .saved_final = false };
+        const save_at: ?u64 = if (text_fallback) blk: {
+            const s_at = savePointFor(text_end + 1, at, r) orelse break :blk null;
+            break :blk if (s_at <= prefill_end) s_at else null;
+        } else savePointFor(n, at, r);
+        var cut_buf: [marks.max_cuts]u64 = undefined;
+        const cuts: []const u64 = if (session_marks) blk: {
+            const limit: u64 = if (text_fallback) @min(text_end, prefill_end) else prefill_end;
+            break :blk marks.plan(n, at, limit, save_at, hints, r, &cut_buf);
+        } else if (save_at) |s_at| blk: {
+            cut_buf[0] = s_at;
+            break :blk cut_buf[0..1];
+        } else &.{};
+        const add_pre = has_images and !text_fallback;
+        const pre_limit: ?u64 = if (save_at) |s_at| @min(s_at, prefill_end + 1) else prefill_end + 1;
+        const kept = mergeCuts(cuts, spans, at, r.min, add_pre, text_end, pre_limit, r, out);
+        const saved_final = save_at != null and kept > 0 and out[kept - 1] == backOf(spans, save_at.?, r.grid);
+        return .{ .kept = kept, .saved_final = saved_final };
+    }
+
+    /// Merges whole-prefill cuts from `marks.plan` / `save_at` with an optional pre-image cut:
+    /// moves each cut out of `spans` via `backOf`, drops cuts `<= at` or `< session_min`,
+    /// optionally appends `pre = text_end / r.grid * r.grid` via `appendPreImageCut`,
+    /// sorts ascending, and deduplicates into `out`, returning the kept count.
+    pub fn mergeCuts(
+        cuts: []const u64,
+        spans: []const [2]u64,
+        at: u64,
+        session_min: u64,
+        add_pre: bool,
+        text_end: u64,
+        limit: ?u64,
+        r: marks.Rules,
+        out: *[marks.max_cuts]u64,
+    ) usize {
+        var sorted_buf: [marks.max_cuts]u64 = undefined;
+        var n_sorted: usize = 0;
+        for (cuts) |c0| {
+            const c = backOf(spans, c0, r.grid);
+            if (c <= at or c < session_min or n_sorted >= sorted_buf.len) continue;
+            sorted_buf[n_sorted] = c;
+            n_sorted += 1;
+        }
+        if (add_pre) {
+            n_sorted = appendPreImageCut(&sorted_buf, n_sorted, text_end, at, limit, spans, r);
+        }
+        std.mem.sort(u64, sorted_buf[0..n_sorted], {}, std.sort.asc(u64));
+        var kept: usize = 0;
+        var last_cut: u64 = at;
+        for (sorted_buf[0..n_sorted]) |c| {
+            if (c <= last_cut) continue;
+            out[kept] = c;
+            kept += 1;
+            last_cut = c;
+        }
+        return kept;
+    }
+
+    fn addCut(p: *Plan, c: u64) void {
+        for (p.cuts[0..p.n_cuts]) |x| if (x == c) return;
+        if (p.n_cuts >= p.cuts.len) return;
+        p.cuts[p.n_cuts] = c;
+        p.n_cuts += 1;
+    }
+
+    /// TF_DSV41_SESSION_MARKS=0 in pieces: pre-image cut when `hasImages()`, plus a final save moved before an
+    /// image it falls inside (`keptFinal`).
     pub fn setFinal(p: *Plan, at: u64, final: ?u64, r: marks.Rules) void {
         p.n_cuts = 0;
-        const fin = p.keptFinal(at, final, r) orelse return;
-        if (fin == final.?) return;
-        p.cuts[0] = fin;
-        p.n_cuts = 1;
+        const fin = p.keptFinal(at, final, r);
+        if (p.hasImages()) {
+            p.n_cuts = appendPreImageCut(&p.cuts, p.n_cuts, p.text_end, at, fin, p.spans, r);
+        }
+        if (fin) |f| if (final == null or f != final.?) p.addCut(f);
+        std.mem.sort(u64, p.cuts[0..p.n_cuts], {}, std.sort.asc(u64));
     }
 
     /// 0090's marks for a prompt of `n` rows resumed at `at`, as the whole prefill plans them (target.zig `prefill`):
@@ -219,9 +338,9 @@ pub const Plan = struct {
             p.cuts[p.n_cuts] = c;
             p.n_cuts += 1;
         }
-        if (moved) {
-            p.cuts[p.n_cuts] = fin.?;
-            p.n_cuts += 1;
+        if (moved) p.addCut(fin.?);
+        if (p.hasImages()) {
+            p.n_cuts = appendPreImageCut(&p.cuts, p.n_cuts, p.text_end, at, fin, p.spans, r);
         }
         std.mem.sort(u64, p.cuts[0..p.n_cuts], {}, std.sort.asc(u64));
     }

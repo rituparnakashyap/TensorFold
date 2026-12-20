@@ -354,3 +354,223 @@ test "DSML opener in prose or without a length-limited tool request is still tex
         try std.testing.expectEqual(@as(usize, 0), whole.calls + streamed.calls);
     }
 }
+
+test "tool_choice none keeps tools in rendered prompt for prefix cache while forbidding tool calls (#272)" {
+    const api = @import("engine_api");
+    const server_mod = @import("server.zig");
+    const model_text = @import("model_text.zig");
+    const errors = @import("errors.zig");
+    const openai = @import("openai.zig");
+    const anthropic_translate = @import("anthropic_translate.zig");
+    const responses_translate = @import("responses_translate.zig");
+    const tokens_mod = @import("tokens.zig");
+    const Conn = @import("http_conn.zig").Conn;
+
+    const ToolPromptText = struct {
+        fn text(t: *@This()) model_text.Text {
+            return .{ .ctx = t, .vtable = &.{
+                .encode = TestText.encode,
+                .decode = decode,
+                .token_id = tokenId,
+                .token_string = tokenString,
+                .vocab_size = vocabSize,
+                .eos_ids = eosIds,
+                .render = render,
+                .template_source = templateSource,
+            } };
+        }
+        fn decode(_: *anyopaque, a: std.mem.Allocator, ids: []const u32) std.mem.Allocator.Error![]u8 {
+            const out = try a.alloc(u8, ids.len);
+            for (ids, out) |id, *b| b.* = @intCast(id);
+            return out;
+        }
+        fn tokenId(_: *anyopaque, _: []const u8) ?u32 {
+            return null;
+        }
+        fn tokenString(_: *anyopaque, a: std.mem.Allocator, id: u32) std.mem.Allocator.Error![]u8 {
+            return std.fmt.allocPrint(a, "{d}", .{id});
+        }
+        fn vocabSize(_: *anyopaque) u32 {
+            return 256;
+        }
+        fn eosIds(_: *anyopaque) []const u32 {
+            return &.{};
+        }
+        fn templateSource(_: *anyopaque) []const u8 {
+            return "";
+        }
+        fn render(_: *anyopaque, a: std.mem.Allocator, _: json.Value, opts: model_text.RenderOptions, _: *[]const u8) model_text.Error!model_text.Rendered {
+            if (opts.tools) |tools| {
+                const tj = try json.stringify(a, tools, .{ .ascii = false });
+                return .{ .text = try std.mem.concat(a, u8, &.{ "TOOLS:", tj, "\nUSER:x" }) };
+            }
+            return .{ .text = try a.dupe(u8, "USER:x") };
+        }
+    };
+
+    const CaptureEngine = struct {
+        reply_tokens: []const u32,
+        last_prompt: []u32 = &.{},
+        last_tools_json: []u8 = &.{},
+        gpa: std.mem.Allocator,
+
+        fn engine(e: *@This()) api.Engine {
+            return .{ .ctx = e, .vtable = &.{ .info = info, .submit = submit, .cancel = cancel, .status = status, .memory = memory } };
+        }
+        fn info(_: *anyopaque) api.Info {
+            return .{ .context_window = 4096 };
+        }
+        fn cancel(_: *anyopaque, _: api.Id) void {}
+        fn status(_: *anyopaque, _: *api.Status, _: []u32) void {}
+        fn memory(_: *anyopaque, _: bool) ?api.Memory {
+            return null;
+        }
+        fn submit(ctx: *anyopaque, id: api.Id, req: *const api.Request, sink: api.Sink) api.SubmitError!void {
+            const e: *@This() = @ptrCast(@alignCast(ctx));
+            e.last_prompt = e.gpa.dupe(u32, req.prompt) catch unreachable;
+            e.last_tools_json = e.gpa.dupe(u8, req.tools_json) catch unreachable;
+            sink.event(sink.ctx, id, &.{ .prefilled = 0 });
+            sink.event(sink.ctx, id, &.{ .tokens = e.reply_tokens });
+            sink.event(sink.ctx, id, &.{ .finished = .{ .reason = .stop } });
+        }
+    };
+
+    const NoHistory = struct {
+        pub fn conversation(_: @This(), _: *errors.Cx, _: json.Value) errors.Refused![]json.Value {
+            return &.{};
+        }
+    };
+
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dsml_call = spellings[1].prefix ++ "hello" ++ spellings[1].suffix;
+    const reply_tokens = try TestText.encode(undefined, a, dsml_call, false);
+
+    var text: ToolPromptText = .{};
+    var cap: CaptureEngine = .{ .reply_tokens = reply_tokens, .gpa = a };
+    var srv = try server_mod.Server.init(std.testing.allocator, std.testing.io, cap.engine(), text.text(), .{
+        .served_name = "test-model",
+        .model_ids = &.{"test-model"},
+        .enable_thinking = false,
+        .use_drafts = false,
+    }, null);
+    defer srv.deinit();
+
+    const CapOut = struct {
+        gpa: std.mem.Allocator,
+        status: ?u16 = null,
+        opened: bool = false,
+        calls: usize = 0,
+        finish: []const u8 = "",
+        content: std.ArrayList(u8) = .empty,
+
+        fn out(c: *@This()) openai.Out {
+            return .{ .ctx = c, .vt = &.{ .open = open, .event = event, .reply = reply } };
+        }
+        fn open(ctx: *anyopaque, _: usize) error{Closed}!void {
+            const c: *@This() = @ptrCast(@alignCast(ctx));
+            c.opened = true;
+        }
+        fn event(ctx: *anyopaque, payload: ?json.Value) error{Closed}!void {
+            const c: *@This() = @ptrCast(@alignCast(ctx));
+            const p = payload orelse return;
+            if (p.get("choices")) |ch| if (ch == .array and ch.array.len > 0) {
+                if (ch.array[0].strField("finish_reason")) |fr| c.finish = c.gpa.dupe(u8, fr) catch unreachable;
+                if (ch.array[0].get("delta")) |d| {
+                    if (d.strField("content")) |s| c.content.appendSlice(c.gpa, s) catch unreachable;
+                    if (d.get("tool_calls")) |tc| if (tc == .array) for (tc.array) |call| {
+                        if (call.get("id") != null) c.calls += 1;
+                    };
+                }
+            };
+        }
+        fn reply(ctx: *anyopaque, status: u16, payload: json.Value) void {
+            const c: *@This() = @ptrCast(@alignCast(ctx));
+            c.status = status;
+            if (payload.get("choices")) |ch| if (ch == .array and ch.array.len > 0) {
+                if (ch.array[0].strField("finish_reason")) |fr| c.finish = c.gpa.dupe(u8, fr) catch unreachable;
+                if (ch.array[0].get("message")) |m| {
+                    if (m.strField("content")) |s| c.content.appendSlice(c.gpa, s) catch unreachable;
+                    if (m.get("tool_calls")) |tc| if (tc == .array) {
+                        c.calls += tc.array.len;
+                    };
+                }
+            };
+        }
+    };
+
+    // 1. OpenAI Chat Completions: auto vs none vs empty tools
+    const runChat = struct {
+        fn run(s: *server_mod.Server, alloc: std.mem.Allocator, raw_body: []const u8) !CapOut {
+            const raw = (try json.parse(alloc, raw_body)).ok;
+            var conn: Conn = .{ .fd = -1, .peer = "", .buf = &.{}, .gpa = alloc };
+            var seen: CapOut = .{ .gpa = alloc };
+            openai.run(s, alloc, seen.out(), .{ .conn = &conn }, true, raw);
+            return seen;
+        }
+    }.run;
+
+    const auto_whole = try runChat(srv, a, dsml_body ++ ",\"tool_choice\":\"auto\",\"stream\":false}");
+    const auto_prompt = cap.last_prompt;
+    const auto_tools_json = cap.last_tools_json;
+    try std.testing.expectEqual(@as(?u16, 200), auto_whole.status);
+    try std.testing.expectEqual(@as(usize, 1), auto_whole.calls);
+    try std.testing.expectEqualStrings("tool_calls", auto_whole.finish);
+
+    const none_whole = try runChat(srv, a, dsml_body ++ ",\"tool_choice\":\"none\",\"stream\":false}");
+    const none_prompt = cap.last_prompt;
+    const none_tools_json = cap.last_tools_json;
+    try std.testing.expectEqual(@as(?u16, 200), none_whole.status);
+    try std.testing.expectEqual(@as(usize, 0), none_whole.calls);
+    try std.testing.expectEqualStrings("stop", none_whole.finish);
+    try std.testing.expectEqualStrings(dsml_call, none_whole.content.items);
+    try std.testing.expectEqualSlices(u32, auto_prompt, none_prompt);
+    try std.testing.expectEqualStrings(auto_tools_json, none_tools_json);
+
+    const none_stream = try runChat(srv, a, dsml_body ++ ",\"tool_choice\":\"none\",\"stream\":true}");
+    try std.testing.expect(none_stream.opened and none_stream.status == null);
+    try std.testing.expectEqual(@as(usize, 0), none_stream.calls);
+    try std.testing.expectEqualStrings("stop", none_stream.finish);
+    try std.testing.expectEqualStrings(dsml_call, none_stream.content.items);
+    try std.testing.expectEqualSlices(u32, auto_prompt, cap.last_prompt);
+
+    const empty_tools_body = "{\"model\":\"test-model\",\"max_tokens\":2000,\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"tools\":[],\"stream\":false}";
+    const empty_whole = try runChat(srv, a, empty_tools_body);
+    try std.testing.expectEqual(@as(?u16, 200), empty_whole.status);
+    try std.testing.expect(cap.last_prompt.len < none_prompt.len);
+
+    // 2. /tokenize (tokens.messageIds) matches rendered prompt for tool_choice none vs auto
+    var cx: errors.Cx = .{ .a = a };
+    const tok_auto = try tokens_mod.messageIds(srv, &cx, (try json.parse(a, dsml_body ++ ",\"tool_choice\":\"auto\"}")).ok);
+    const tok_none = try tokens_mod.messageIds(srv, &cx, (try json.parse(a, dsml_body ++ ",\"tool_choice\":\"none\"}")).ok);
+    try std.testing.expectEqualSlices(u32, tok_auto, tok_none);
+    try std.testing.expectEqualSlices(u32, auto_prompt, tok_none);
+
+    // 3. Anthropic Messages translation with tool_choice: {"type":"none"}
+    const anth_none_body =
+        "{\"model\":\"test-model\",\"max_tokens\":2000,\"messages\":[{\"role\":\"user\",\"content\":\"x\"}]," ++
+        "\"tools\":[{\"name\":\"lookup\",\"input_schema\":{\"type\":\"object\"}}],\"tool_choice\":{\"type\":\"none\"},\"stream\":false}";
+    const anth_chat = try anthropic_translate.translate(&cx, (try json.parse(a, anth_none_body)).ok, false);
+    var anth_conn: Conn = .{ .fd = -1, .peer = "", .buf = &.{}, .gpa = a };
+    var anth_seen: CapOut = .{ .gpa = a };
+    openai.run(srv, a, anth_seen.out(), .{ .conn = &anth_conn }, true, anth_chat);
+    try std.testing.expectEqual(@as(?u16, 200), anth_seen.status);
+    try std.testing.expectEqual(@as(usize, 0), anth_seen.calls);
+    try std.testing.expectEqualStrings("stop", anth_seen.finish);
+    try std.testing.expect(cap.last_tools_json.len > 0);
+    try std.testing.expect(cap.last_prompt.len > 6);
+
+    // 4. Responses translation with tool_choice: "none"
+    const resp_none_body =
+        "{\"model\":\"test-model\",\"input\":\"x\",\"tools\":[{\"type\":\"function\",\"name\":\"lookup\",\"parameters\":{\"type\":\"object\"}}],\"tool_choice\":\"none\"}";
+    const resp_chat = (try responses_translate.translate(&cx, (try json.parse(a, resp_none_body)).ok, NoHistory{})).chat;
+    var resp_conn: Conn = .{ .fd = -1, .peer = "", .buf = &.{}, .gpa = a };
+    var resp_seen: CapOut = .{ .gpa = a };
+    openai.run(srv, a, resp_seen.out(), .{ .conn = &resp_conn }, true, resp_chat);
+    try std.testing.expectEqual(@as(?u16, 200), resp_seen.status);
+    try std.testing.expectEqual(@as(usize, 0), resp_seen.calls);
+    try std.testing.expectEqualStrings("stop", resp_seen.finish);
+    try std.testing.expect(cap.last_tools_json.len > 0);
+    try std.testing.expect(cap.last_prompt.len > 6);
+}

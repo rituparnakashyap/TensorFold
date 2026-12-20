@@ -302,34 +302,24 @@ pub const GpuTarget = struct {
             // the rows before the last token prefill; the last token is the pending row of the first verify window
             const sp = pk.promptSplit(rest.len, .verify);
             pf.state(t.f).taps_rows = 0; // a one-token prompt prefills nothing: no stale taps handed over
-            // sessions: the prompt's snapshot at its replay point: its rows prefilled, an entry, then the rest
-            const save_at: ?u64 = if (t.sessions == null) null else if (text_fallback) blk: {
-                const s_at = ced.savePoint(text_end + 1, at) orelse break :blk null;
-                break :blk if (s_at <= at + sp.prefill) s_at else null;
-            } else ced.savePoint(eff_ids.len, at);
-            // TF_DSV41_SESSION_MARKS: up to two more snapshots before it, at the system block's cuts and a rewind
-            // point (kv/marks.zig); off, or no sessions: the save point alone, the calls as before
+            // sessions: plan the prompt's replay snapshot(s) via the shared pure whole-prefill helper
+            // (ced.savePoint + optional TF_DSV41_SESSION_MARKS + pre-image cut for content-keyed image prompts)
             var cut_buf: [marks.max_cuts]u64 = undefined;
-            const cuts: []const u64 = if (t.sessions != null and t.session_marks) blk: {
-                const limit: u64 = if (text_fallback) @min(text_end, at + sp.prefill) else at + sp.prefill;
-                break :blk marks.plan(eff_ids.len, at, limit, save_at, .{ .starts = hints.starts, .shared = hints.shared }, .{}, &cut_buf);
-            } else if (save_at) |s_at| blk: {
-                cut_buf[0] = s_at;
-                break :blk cut_buf[0..1];
-            } else &.{};
-            // a cut inside an image moves to the grid row before it (as `Plan.setMarks` in pieces); none at or
-            // before the resume point or a kept one, none under the smallest snapshot
-            var kept: usize = 0;
-            var last_cut: u64 = at;
-            for (cuts) |c0| {
-                const c = vp.backOf(spans, c0, ced.grid);
-                if (c <= last_cut or c < ced.session_min) continue;
-                cut_buf[kept] = c;
-                kept += 1;
-                last_cut = c;
-            }
-            const saved_final = save_at != null and kept > 0 and cut_buf[kept - 1] == vp.backOf(spans, save_at.?, ced.grid);
-            const moved_cuts = cut_buf[0..kept];
+            const planned = vp.Plan.planWholePrefillCuts(
+                t.sessions != null,
+                t.session_marks,
+                imgs.len > 0,
+                text_fallback,
+                eff_ids.len,
+                at,
+                at + sp.prefill,
+                text_end,
+                spans,
+                .{ .starts = hints.starts, .shared = hints.shared },
+                .{ .grid = ced.grid, .min = ced.session_min },
+                &cut_buf,
+            );
+            const moved_cuts = cut_buf[0..planned.kept];
             var from: usize = at;
             for (moved_cuts) |s_at| {
                 const cut: usize = @intCast(s_at);
@@ -341,7 +331,7 @@ pub const GpuTarget = struct {
                 from = cut;
             }
             try t.f.prefill(eff_ids[from .. at + sp.prefill]);
-            const marked = moved_cuts.len - @intFromBool(saved_final);
+            const marked = moved_cuts.len - @intFromBool(planned.saved_final);
             t.marks_saved += marked;
             if (!quiet and marked > 0) std.log.scoped(.dsv41).info("sessions: slot {d} prompt {d} resumed {d}, snapshots at {any} ({d} marks so far)", .{ slot, eff_ids.len, at, moved_cuts, t.marks_saved });
             // the decoder replay over the prompt's tail (full mode: nothing)
