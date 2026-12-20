@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "../exl3_decode.cuh"
+#include "common/cp_async.cuh"
 #include "common/qmm_frag.cuh"
 
 using namespace tf_exl3;
@@ -69,6 +70,26 @@ __device__ __forceinline__ void finish(float (&v)[4], int lane, const half* svh,
     }
 }
 
+__device__ __forceinline__ void store_or_rot(float (&v)[4], int lane, void* y, int y_dtype, size_t idx,
+                                             const half* rot_suh, int col) {
+    if (rot_suh == nullptr) {
+        store4(y, y_dtype, idx, v);
+        return;
+    }
+    // Fused wo_a -> wo_b.xh epilogue rotation: bit-exact to BF16 store4 + seg_rot_in_kernel(rot_suh -> F16 xh).
+    const uint2 sv = __ldg(reinterpret_cast<const uint2*>(rot_suh + col));
+    const half2 s0 = *reinterpret_cast<const half2*>(&sv.x);
+    const half2 s1 = *reinterpret_cast<const half2*>(&sv.y);
+    v[0] = __bfloat162float(__float2bfloat16_rn(v[0])) * __half2float(__low2half(s0));
+    v[1] = __bfloat162float(__float2bfloat16_rn(v[1])) * __half2float(__high2half(s0));
+    v[2] = __bfloat162float(__float2bfloat16_rn(v[2])) * __half2float(__low2half(s1));
+    v[3] = __bfloat162float(__float2bfloat16_rn(v[3])) * __half2float(__high2half(s1));
+    fwht128(v, lane);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) v[j] *= HAD_SCALE;
+    store4(y, F16, idx, v);
+}
+
 template <int K2>
 __host__ __device__ constexpr bool step_shuffled() {
     return K2 == 2 || K2 == 4;
@@ -84,14 +105,14 @@ __device__ __forceinline__ void load_step(const uint32_t* step, int lane, uint32
     constexpr int TW = tile_words<K2>(), LW = lane_words<K2>();
     if constexpr (step_shuffled<K2>()) {
 #pragma unroll
-        for (int c = 0; c < step_regs<K2>(); ++c) raw[c] = __ldg(step + c * 32 + lane);
+        for (int c = 0; c < step_regs<K2>(); ++c) raw[c] = tf_common::ld_nc_evict_first32(step + c * 32 + lane);
     } else {
         int word, offset;
         lane_start<K2>(lane, word, offset);
 #pragma unroll
         for (int j = 0; j < 8; ++j)
 #pragma unroll
-            for (int q = 0; q < LW; ++q) raw[j * LW + q] = __ldg(step + j * TW + (word + q) % TW);
+            for (int q = 0; q < LW; ++q) raw[j * LW + q] = tf_common::ld_nc_evict_first32(step + j * TW + (word + q) % TW);
     }
 }
 
@@ -143,6 +164,7 @@ struct LinSeg {
     float* Z;               // [SK, M, N] fp32 when SK > 1
     int* counters;          // [8 * N / 128], left zero
     int K, N, SK, wk, p0, ld;
+    const half* rot_suh;    // optional fused epilogue rotation (e.g., wo_a -> wo_b.xh F16); null: normal store
 };
 struct LinTable {
     LinSeg s[MAXSEG];
@@ -270,10 +292,10 @@ __global__ void __launch_bounds__(WK * 32, MINB) seg_linear_kernel(const LinTabl
         for (int i = 0; i < steps; ++i) {
             const int kt = kt0 + i;
             uint32_t a[4];
-            a[0] = __ldg(reinterpret_cast<const uint32_t*>(x0 + kt * 16 + 2 * t));
-            a[1] = __ldg(reinterpret_cast<const uint32_t*>(x1 + kt * 16 + 2 * t));
-            a[2] = __ldg(reinterpret_cast<const uint32_t*>(x0 + kt * 16 + 2 * t + 8));
-            a[3] = __ldg(reinterpret_cast<const uint32_t*>(x1 + kt * 16 + 2 * t + 8));
+            a[0] = *reinterpret_cast<const uint32_t*>(x0 + kt * 16 + 2 * t);
+            a[1] = *reinterpret_cast<const uint32_t*>(x1 + kt * 16 + 2 * t);
+            a[2] = *reinterpret_cast<const uint32_t*>(x0 + kt * 16 + 2 * t + 8);
+            a[3] = *reinterpret_cast<const uint32_t*>(x1 + kt * 16 + 2 * t + 8);
             if constexpr (PF) {
                 if (i + 1 < steps) load_step<K2>(tile + (size_t)(i + 1) * s.stride_k, lane, nxt);
             }
@@ -321,7 +343,7 @@ __global__ void __launch_bounds__(WK * 32, MINB) seg_linear_kernel(const LinTabl
                         v[0] += qv.x; v[1] += qv.y; v[2] += qv.z; v[3] += qv.w;
                     }
                     finish(v, lane, svh, nullptr, col0 + 4 * lane);
-                    store4(y, y_dtype, (size_t)(m0 + rlo + r) * ld + col0 + 4 * lane, v);
+                    store_or_rot(v, lane, y, y_dtype, (size_t)(m0 + rlo + r) * ld + col0 + 4 * lane, s.rot_suh, col0 + 4 * lane);
                 }
             } else {
                 for (int idx = threadIdx.x; idx < rn * 32; idx += WK * 32) {
@@ -351,7 +373,7 @@ __global__ void __launch_bounds__(WK * 32, MINB) seg_linear_kernel(const LinTabl
                     }
                     float v[4] = {sm.x, sm.y, sm.z, sm.w};
                     finish(v, lane, svh, nullptr, col0 + 4 * lane);
-                    store4(y, y_dtype, (size_t)(m0 + r) * ld + col0 + 4 * lane, v);
+                    store_or_rot(v, lane, y, y_dtype, (size_t)(m0 + r) * ld + col0 + 4 * lane, s.rot_suh, col0 + 4 * lane);
                 }
                 if (threadIdx.x == 0) counters[pass * NB + nb] = 0;
             }

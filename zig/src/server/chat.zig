@@ -80,6 +80,10 @@ pub const Input = struct {
     execution_witness: bool = false,
     /// The reply continues the final assistant message (continue_final_message, or a Messages prefill): prefill.zig.
     prefill: bool = false,
+    /// OpenAI `prediction` content text parts for lossless copy-drafting (0072); never enters prompt/KV.
+    prediction: []const []const u8 = &.{},
+    /// Original client-requested reasoning_effort before template coercion (used for per-effort budgets).
+    requested_effort: ?[]const u8 = null,
 
     /// The prompt rows the engine computes: ``prompt_logprobs``' alternatives, or echo's ``logprobs`` when more.
     pub fn promptRows(input: Input) ?u8 {
@@ -314,6 +318,62 @@ pub const Prepared = struct {
 };
 
 /// Render ``input`` and run every check that can refuse it, before anything reaches the client or the engine.
+/// The reasoning budget of a request without an explicit thinking_budget: its requested effort's
+/// (--thinking-budget-low/-medium), else --thinking-budget. An explicit thinking_budget (including 0)
+/// takes precedence and is not overridden by per-effort defaults.
+fn resolveThinkingBudget(config: anytype, budget_field: ?Value, requested_effort: ?[]const u8) error{InvalidBudget}!u32 {
+    if (budget_field) |bf| {
+        if (bf != .null) {
+            const explicit = bf.int64() orelse return error.InvalidBudget;
+            if (explicit < 0 or explicit > std.math.maxInt(u32)) return error.InvalidBudget;
+            if (explicit > 0) return @intCast(explicit);
+        }
+    }
+    const eff = effortBudget(config, requested_effort);
+    if (eff <= 0) return 0;
+    return @intCast(@min(eff, std.math.maxInt(u32)));
+}
+
+fn effortBudget(config: anytype, effort: ?[]const u8) i64 {
+    const e = effort orelse return config.thinking_budget;
+    const named: i64 = if (std.ascii.eqlIgnoreCase(e, "low") or std.ascii.eqlIgnoreCase(e, "minimal"))
+        config.thinking_budget_low
+    else if (std.ascii.eqlIgnoreCase(e, "medium")) config.thinking_budget_medium else 0;
+    return if (named > 0) named else config.thinking_budget;
+}
+
+test "effortBudget and resolveThinkingBudget: zero inherits effort/global default, invalid refused, positive overrides" {
+    const C = struct { thinking_budget: i64 = 0, thinking_budget_low: i64 = 1024, thinking_budget_medium: i64 = 4096 };
+    try std.testing.expectEqual(@as(i64, 1024), effortBudget(C{}, "low"));
+    try std.testing.expectEqual(@as(i64, 1024), effortBudget(C{}, "minimal"));
+    try std.testing.expectEqual(@as(i64, 4096), effortBudget(C{}, "Medium"));
+    try std.testing.expectEqual(@as(i64, 0), effortBudget(C{}, "high"));
+    try std.testing.expectEqual(@as(i64, 0), effortBudget(C{}, null));
+    try std.testing.expectEqual(@as(i64, 8000), effortBudget(C{ .thinking_budget = 8000, .thinking_budget_low = 0 }, "low"));
+    // explicit 0 inherits configured effort/global default (matching TensorFold contract)
+    try std.testing.expectEqual(@as(u32, 1024), try resolveThinkingBudget(C{ .thinking_budget = 8000 }, .{ .int = "0" }, "low"));
+    try std.testing.expectEqual(@as(u32, 8000), try resolveThinkingBudget(C{ .thinking_budget = 8000 }, .{ .int = "0" }, "high"));
+    // explicit positive wins over effort budget
+    try std.testing.expectEqual(@as(u32, 256), try resolveThinkingBudget(C{}, .{ .int = "256" }, "low"));
+    // out-of-range explicit budgets must be refused, never silently disabled/saturated/fallen through
+    try std.testing.expectError(error.InvalidBudget, resolveThinkingBudget(C{}, .{ .int = "-1" }, "low"));
+    try std.testing.expectError(error.InvalidBudget, resolveThinkingBudget(C{}, .{ .int = "4294967296" }, "low"));
+    try std.testing.expectError(error.InvalidBudget, resolveThinkingBudget(C{}, .{ .int = "9223372036854775808" }, "low"));
+    // omitted or null falls back to requested effort budget
+    try std.testing.expectEqual(@as(u32, 1024), try resolveThinkingBudget(C{}, null, "low"));
+    try std.testing.expectEqual(@as(u32, 4096), try resolveThinkingBudget(C{}, .null, "medium"));
+    try std.testing.expectEqual(@as(u32, 8000), try resolveThinkingBudget(C{ .thinking_budget = 8000 }, null, "high"));
+    // thinkingFields preserves raw_effort before template coercion so low/medium budgets still fire on high-only templates
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var cx: Cx = .{ .a = arena.allocator() };
+    const body = (try json.parse(arena.allocator(), "{\"reasoning_effort\":\"low\"}")).ok;
+    const tf = try fields_mod.thinkingFields(&cx, body, &.{"high"});
+    try std.testing.expectEqualStrings("high", tf.effort.?);
+    try std.testing.expectEqualStrings("low", tf.raw_effort.?);
+    try std.testing.expectEqual(@as(u32, 1024), try resolveThinkingBudget(C{}, null, tf.raw_effort));
+}
+
 pub fn prepare(srv: *Server, cx: *Cx, initial: Input, gone: anytype) Failure!Prepared {
     const a = cx.a;
     var input = initial;
@@ -411,6 +471,26 @@ pub fn prepare(srv: *Server, cx: *Cx, initial: Input, gone: anytype) Failure!Pre
             request.memory_strip = @intCast(srv.empty_system_prefix.len);
         }
     }
+    // OpenAI `prediction` copy-drafting (0072): tokenize parts without BOS, separated by >= vbase sentinel.
+    if (srv.info.prediction and input.prediction.len > 0 and drafts and rendered.images.len == 0 and rendered.audios.len == 0 and !background) {
+        const pred_sep: u32 = (1 << 24) + 1;
+        const cap: usize = srv.info.prediction_max;
+        if (cap > 0) {
+            var pred_ids: std.ArrayList(u32) = .empty;
+            for (input.prediction) |part| {
+                if (part.len == 0 or pred_ids.items.len >= cap) continue;
+                const enc = srv.text.encode(a, part, false) catch continue;
+                if (enc.len == 0) continue;
+                if (pred_ids.items.len > 0) {
+                    if (pred_ids.items.len + 1 >= cap) break;
+                    pred_ids.append(a, pred_sep) catch break;
+                }
+                const take = @min(enc.len, cap - pred_ids.items.len);
+                pred_ids.appendSlice(a, enc[0..take]) catch break;
+            }
+            if (pred_ids.items.len > 0) request.prediction = pred_ids.items;
+        }
+    }
     const salt = if (input.cache_salt != 0) input.cache_salt else cx.cache_salt;
     if (salt != 0) request.cache_key = try @import("cache_salt.zig").key(srv, cx, request.cacheKey(), salt);
     request.salted = salt != 0;
@@ -426,13 +506,15 @@ pub fn prepare(srv: *Server, cx: *Cx, initial: Input, gone: anytype) Failure!Pre
     errdefer srv.release(false, request);
     if (reasoning) {
         const budget_field = f.get("thinking_budget");
-        const budget: i64 = if (budget_field != null and budget_field.?.truthy()) budget_field.?.int64() orelse 0 else srv.config.thinking_budget;
+        const requested_effort = input.requested_effort orelse asked orelse srv.config.reasoning_effort;
+        const budget: u32 = resolveThinkingBudget(srv.config, budget_field, requested_effort) catch
+            return cx.refuse("thinking_budget must be an integer from 0 to 4294967295, or null");
         if (budget > 0 and !srv.info.capability(.thinking_budget))
             return cx.refuse("thinking_budget is not supported by this native engine");
         if (srv.think_close.len > 0) request.loop_guard = srv.config.loop_guard;
         request.loop_stop = request.loop_guard and srv.config.loop_stop;
         if ((budget > 0 or request.loop_guard) and srv.think_close.len > 0) {
-            if (budget > 0) request.think_budget = @intCast(@min(budget, std.math.maxInt(u32)));
+            if (budget > 0) request.think_budget = budget;
             request.think_close = srv.think_close;
             request.think_end = srv.think_close_end;
         }

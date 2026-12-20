@@ -148,7 +148,11 @@ pub const SchedHost = struct {
         const h = self(ctx);
         std.debug.assert(key == h.cur.key);
         const ss = h.gt.sessions.?;
-        const x = try ss.find(h.cur.prompt);
+        // an image prompt looks up as its target resumes it (target.zig `begin`): by its pictures' key, or its text
+        var vplan = try kv.vision_pieces.Plan.init(h.gpa, h.cur.prompt, h.cur.images, h.cur.cache_key, .{ .model = false });
+        defer vplan.deinit(h.gpa);
+        // an entry ending strictly inside one of this prompt's images is passed over (vision_pieces.findOutside)
+        const x = try ss.find(vplan.probe(h.cur.prompt), vplan.spans);
         return .{ .hit = if (x) |y| .{ .id = y.id, .pos = y.pos, .ram = y.ram } else null, .miss = ss.store.last };
     }
 
@@ -179,6 +183,7 @@ pub const SchedHost = struct {
     fn began(ctx: *anyopaque, key: usize, damaged: bool) void {
         const h = self(ctx);
         _ = h.admits.remove(key);
+        h.p.setCuts(key, h.gt.takeBegunCuts());
         if (damaged) h.p.damaged(key);
     }
 

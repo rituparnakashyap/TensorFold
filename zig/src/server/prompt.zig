@@ -159,7 +159,11 @@ fn render(srv: *Server, a: std.mem.Allocator, messages: Value, options_: model_t
         bytes = &.{}; // the replacement moves the bytes: no message starts
     };
     const ids = try rendered.encode(srv.text, a, problem);
-    if (starts) |out| out.* = try @import("message_starts.zig").tokens(srv.text, a, rendered, ids, bytes);
+    if (starts) |out| {
+        out.* = try @import("message_starts.zig").tokens(srv.text, a, rendered, ids, bytes);
+        // the native DeepSeek encoder says no bytes; its role tokens start every message (TF_DSV41_SESSION_MARKS)
+        if (out.*.len == 0 and srv.text.role_marks) out.* = try @import("deepseek_starts.zig").scan(srv.text, a, ids);
+    }
     return .{ .ids = ids, .closed = templateClosed(rendered, srv.markers.close) };
 }
 
@@ -293,7 +297,11 @@ fn prepareFull(srv: *Server, cx: *Cx, input: chat.Input, thinking: bool, effort:
     if (history_len == 0 and prompt.len > 1 and std.mem.eql(u32, history, prompt)) history_len = prompt.len - 1; // a template with no generation suffix
     if (history_len > 0) history_len = continuedLen(srv, cx, input.messages, input.tools, thinking, effort, history, history_len);
     // --vision: placeholders expanded to image tokens before the window, chunks and cache see it; no rewind kept
-    if (try images.expandWith(srv.info.vision, if (srv.config.vision_urls) images.Fetch.network(srv.io) else null, srv.text, cx, input.messages, prompt, history_len, input.image_bytes, srv.imageCache())) |x| return .{ .ids = x.ids, .history_len = x.history_len, .images = x.images, .cache_key = x.cache_key, .frames = x.frames };
+    if (try images.expandWith(srv.info.vision, if (srv.config.vision_urls) images.Fetch.network(srv.io) else null, srv.text, cx, input.messages, prompt, history_len, input.image_bytes, srv.imageCache())) |x| {
+        // Expansion moves every later role. Scan the final token rows, never the image cache hashes.
+        const starts = if (marks and srv.text.role_marks) try @import("deepseek_starts.zig").scan(srv.text, cx.a, x.ids) else &.{};
+        return .{ .ids = x.ids, .history_len = x.history_len, .images = x.images, .cache_key = x.cache_key, .frames = x.frames, .message_starts = starts };
+    }
     // audio input: the rendered prompt with each clip's rows (audio.zig)
     if (try audio.expand(srv.info.audio, cx, input.messages, prompt, history_len)) |x| return .{ .ids = x.ids, .history_len = x.history_len, .audios = x.audios, .cache_key = x.cache_key };
     const count = if (input.messages == .array) input.messages.array.len else 0;
@@ -374,6 +382,7 @@ pub fn systemPrefixLen(srv: *Server, cx: *Cx, messages: Value, tools: []const Va
     const other = renderIds(srv, &scratch, .{ .array = probe }, tools, thinking, effort, true) catch return 0;
     var shared: usize = 0;
     while (shared < @min(prompt_ids.len, other.len) and prompt_ids[shared] == other[shared]) shared += 1;
+    if (srv.text.role_marks) shared = @import("deepseek_starts.zig").systemEnd(srv.text, other, shared);
     return if (shared >= 512) shared else 0;
 }
 

@@ -10,6 +10,7 @@ pub const kv_glue = @import("kernels_kv_glue.zig");
 pub const replay = @import("kernels_replay.zig");
 pub const ops = @import("kernels_ops.zig");
 pub const release = @import("kernels_release.zig");
+pub const plain_blas = @import("plain_blas.zig");
 /// sampling.cu (its own module, loaded by the keyed sampler)
 pub const sampling = @import("sampling_kernels.zig");
 
@@ -92,6 +93,8 @@ pub const Kernels = struct {
     ops: ops.Functions,
     sms: usize,
     rel: ?Release = null,
+    plain_blas: ?*plain_blas.PlainBlas = null,
+    pfd_fp8_scratch: ?*ops.PfdFp8Scratch = null,
 
     /// Loads every module and resolves every instance the launches can use.
     pub fn load(ctx: *const cuda.Context) !Kernels {
@@ -100,6 +103,8 @@ pub const Kernels = struct {
         const d = ctx.d;
         var k: Kernels = undefined;
         k.rel = null;
+        k.plain_blas = null;
+        k.pfd_fp8_scratch = null;
         const list = [_][]const u8{ images.exl3_experts, images.x3ld, images.x3pf, images.x3gm, images.linear, images.x3seg, images.dense3, images.attn, images.topk, images.mhc, images.mhc_pf, images.router_gemv, images.pfdense_k8, images.pfdense_k10, images.pfdense_k12, images.pfdense_k16, images.engram_gate, images.l2pace, images.l2pf, images.x3gm_plan, images.topk_keys, images.pointwise, images.kvsplit, images.glue, images.x3gm3, images.pfglue, images.router_glue, images.kv_glue, images.x3ld_epi, images.topk_b };
         comptime std.debug.assert(list.len == @typeInfo(@FieldType(Kernels, "mods")).array.len);
         var loaded: usize = 0;
@@ -116,11 +121,17 @@ pub const Kernels = struct {
         const m = k.mods;
         k.ops = try ops.Functions.resolve(m[7], m[8], m[9], m[10], m[11], .{ m[12], m[13], m[14], m[15] }, m[16], m[17], m[18], m[20], m[21], m[22], m[23], m[25], m[29], optin);
         k.sms = @intCast(try ctx.attribute(.multiprocessor_count));
+        k.pfd_fp8_scratch = try ops.PfdFp8Scratch.create();
+        errdefer if (k.pfd_fp8_scratch) |sc| sc.deinit();
         try k.loadLin2(d, blk: {
             var lm = try dense.lin2ModeWk(env("TF_DSV41_LIN2"), env("TF_DSV41_LIN2_PF"), env("TF_DSV41_LIN2_WK"));
             lm.cluster = try dense.lin2Cluster(env("TF_DSV41_LIN2_CLUSTER"));
             break :blk lm;
         });
+        k.plain_blas = plain_blas.PlainBlas.init(d) catch |e| blk: {
+            std.log.scoped(.dsv41).warn("plain_blas: cuBLASLt unavailable ({t})", .{e});
+            break :blk null;
+        };
         return k;
     }
 
@@ -168,6 +179,8 @@ pub const Kernels = struct {
     }
 
     pub fn deinit(k: *Kernels) void {
+        if (k.plain_blas) |pb| pb.deinit();
+        if (k.pfd_fp8_scratch) |sc| sc.deinit();
         if (k.rel) |*r| r.unload();
         if (k.dense.lin2) |*l| l.module.unload();
         for (&k.mods) |*m| m.unload();
@@ -180,7 +193,7 @@ pub const Kernels = struct {
 
     /// Attention, top-k, mHC, router, pfdense, Engram gate and L2 launches on one stream.
     pub fn others(k: *const Kernels, s: cuda.Stream) ops.Ops {
-        return .{ .f = &k.ops, .s = s };
+        return .{ .f = &k.ops, .s = s, .pfd_scratch = k.pfd_fp8_scratch };
     }
 
     pub fn kvStore(k: *const Kernels, s: cuda.Stream) kv_glue.Ops {

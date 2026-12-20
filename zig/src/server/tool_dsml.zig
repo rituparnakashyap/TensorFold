@@ -86,7 +86,76 @@ fn allSpace(s: []const u8) bool {
     return reply_text.pyStrip(s).len == 0;
 }
 
-/// Every invoke of a block's inside in spelling ``sp``, or Invalid when anything in it is not a well-formed invoke.
+/// Strict finiteness check for inferred JSON values: rejects NaN and +/-Infinity (including numeric overflow like 1e400).
+pub fn allFiniteFloats(v: Value) bool {
+    return switch (v) {
+        .float => |f| std.math.isFinite(f),
+        .array => |items| for (items) |item| {
+            if (!allFiniteFloats(item)) break false;
+        } else true,
+        .object => |obj| for (obj.values()) |item| {
+            if (!allFiniteFloats(item)) break false;
+        } else true,
+        else => true,
+    };
+}
+
+const ParamKind = enum { string, typed, inferred };
+
+/// Parses the parameters inside a single DSML ``<invoke>`` body; returns null if any parameter is malformed.
+fn parseInvokeBody(a: Allocator, body: []const u8, sp: *const Spelling) Allocator.Error!?*json.Object {
+    const arguments = try json.newObject(a);
+    var p: usize = 0;
+    var kept: usize = 0;
+    var residue: std.ArrayList(u8) = .empty;
+    while (find(body, sp.param_open, p)) |ps| {
+        p = ps + 1;
+        const ns = ps + sp.param_open.len;
+        const nq = std.mem.indexOfScalarPos(u8, body, ns, '"') orelse continue;
+        const flag = body[nq..];
+        const kind: ParamKind = if (std.mem.startsWith(u8, flag, "\" string=\"true\">"))
+            .string
+        else if (std.mem.startsWith(u8, flag, "\" string=\"false\">"))
+            .typed
+        else if (std.mem.startsWith(u8, flag, "\">"))
+            .inferred
+        else
+            continue;
+        const flag_len: usize = switch (kind) {
+            .string => "\" string=\"true\">".len,
+            .typed => "\" string=\"false\">".len,
+            .inferred => "\">".len,
+        };
+        const v_start = nq + flag_len;
+        const pe = find(body, sp.param_close, v_start) orelse continue;
+        const value = body[v_start..pe];
+        try residue.appendSlice(a, body[kept..ps]);
+        kept = pe + sp.param_close.len;
+        p = kept;
+        switch (kind) {
+            .string => try arguments.put(a, body[ns..nq], .{ .string = value }),
+            .typed => switch (try json.parseText(a, value)) {
+                .ok => |v| {
+                    if (!tool_params.finiteJson(value) or !tool_params.finiteDecoded(v)) return null;
+                    try arguments.put(a, body[ns..nq], v);
+                },
+                .err => return null,
+            },
+            .inferred => switch (try json.parseText(a, value)) {
+                .ok => |v| {
+                    if (!tool_params.finiteJson(value) or !allFiniteFloats(v)) return null;
+                    try arguments.put(a, body[ns..nq], v);
+                },
+                .err => try arguments.put(a, body[ns..nq], .{ .string = value }),
+            },
+        }
+    }
+    try residue.appendSlice(a, body[kept..]);
+    if (!allSpace(residue.items)) return null;
+    return arguments;
+}
+
+/// Every invoke of a block's inside in spelling ``sp``, or Invalid when any invoke or outer markup is malformed.
 pub fn calls(a: Allocator, block: []const u8, sp: *const Spelling) Error![]Call {
     var out: std.ArrayList(Call) = .empty;
     var at: usize = 0;
@@ -101,35 +170,7 @@ pub fn calls(a: Allocator, block: []const u8, sp: *const Spelling) Error![]Call 
         at = e + sp.invoke_close.len;
         pos = at;
         const body = block[q + 2 .. e];
-        const arguments = try json.newObject(a);
-        var p: usize = 0;
-        var kept: usize = 0;
-        var residue: std.ArrayList(u8) = .empty;
-        while (find(body, sp.param_open, p)) |ps| {
-            p = ps + 1;
-            const ns = ps + sp.param_open.len;
-            const nq = std.mem.indexOfScalarPos(u8, body, ns, '"') orelse continue;
-            const flag = body[nq..];
-            const is_string = std.mem.startsWith(u8, flag, "\" string=\"true\">");
-            if (!is_string and !std.mem.startsWith(u8, flag, "\" string=\"false\">")) continue;
-            const v_start = nq + (if (is_string) "\" string=\"true\">".len else "\" string=\"false\">".len);
-            const pe = find(body, sp.param_close, v_start) orelse continue;
-            const value = body[v_start..pe];
-            try residue.appendSlice(a, body[kept..ps]);
-            kept = pe + sp.param_close.len;
-            p = kept;
-            if (is_string) {
-                try arguments.put(a, body[ns..nq], .{ .string = value });
-            } else switch (try json.parseText(a, value)) {
-                .ok => |v| {
-                    if (!tool_params.finiteJson(value) or !tool_params.finiteDecoded(v)) return error.Invalid;
-                    try arguments.put(a, body[ns..nq], v);
-                },
-                .err => return error.Invalid,
-            }
-        }
-        try residue.appendSlice(a, body[kept..]);
-        if (!allSpace(residue.items)) return error.Invalid;
+        const arguments = (try parseInvokeBody(a, body, sp)) orelse return error.Invalid;
         try out.append(a, .{ .name = reply_text.pyStrip(block[name_start..q]), .arguments = .{ .object = arguments } });
     }
     if (out.items.len == 0 or !allSpace(block[at..])) return error.Invalid;

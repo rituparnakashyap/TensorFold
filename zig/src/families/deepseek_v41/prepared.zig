@@ -21,21 +21,23 @@ pub const Key = struct {
     format: @import("config.zig").Format = .exl3,
     /// the release's resolved cuts (release_shard.zig over the mesh): a slice that moves at the same shape is a new key
     cuts: ?@import("release_shard.zig").Cuts = null,
+    /// TF_DSV41_BIAS_VL under TF_DSV41_IMAGES=native: every backbone layer also holds moe.bias_vl (one more tensor)
+    image_bias: bool = false,
 };
 
 /// The key of rank `rank` of `world`: the checkpoint's format and, for the release, its cuts on the mesh.
-pub fn keyFor(c: *const @import("config.zig").Config, rank: u32, world: u32, blocks: []const u32, dspark: bool) !Key {
+pub fn keyFor(c: *const @import("config.zig").Config, rank: u32, world: u32, blocks: []const u32, dspark: bool, image_bias: bool) !Key {
     const cuts = if (c.format == .release_fp8) try @import("release_shard.zig").Cuts.of(c, rank, world) else null;
-    return .{ .rank = rank, .world = world, .o_groups = c.o_groups, .blocks = blocks, .dspark = dspark, .format = c.format, .cuts = cuts };
+    return .{ .rank = rank, .world = world, .o_groups = c.o_groups, .blocks = blocks, .dspark = dspark, .format = c.format, .cuts = cuts, .image_bias = image_bias };
 }
 
 test "a serving key carries the release format and its rank's cuts; EXL3 keys keep the defaults" {
     var c: @import("config.zig").Config = .{};
-    const exl3 = try keyFor(&c, 1, 4, &.{ 0, 1 }, false);
+    const exl3 = try keyFor(&c, 1, 4, &.{ 0, 1 }, false, false);
     try std.testing.expectEqual(@import("config.zig").Format.exl3, exl3.format);
     try std.testing.expect(exl3.cuts == null);
     c.format = .release_fp8;
-    const rel = try keyFor(&c, 1, 4, &.{ 0, 1 }, false);
+    const rel = try keyFor(&c, 1, 4, &.{ 0, 1 }, false, false);
     try std.testing.expectEqual(@import("config.zig").Format.release_fp8, rel.format);
     try std.testing.expectEqualDeep(try @import("release_shard.zig").Cuts.of(&c, 1, 4), rel.cuts.?);
 }
@@ -76,6 +78,8 @@ pub const Cache = struct {
         // the mesh's split is outside `sources` too, so a release key holds its resolved ranges
         if (key.cuts) |c| for ([_]@import("partition.zig").Share{ c.groups, c.width, c.ids, c.vocab }) |r|
             h.update(std.mem.asBytes(&[_]u32{ r.lo, r.len }));
+        // only when on, so the folders of text-only keys keep their names
+        if (key.image_bias) h.update("image_bias");
         var d: [32]u8 = undefined;
         h.final(&d);
         const hex = std.fmt.bytesToHex(d, .lower);
@@ -503,4 +507,23 @@ test "prepared: a release key moves with its resolved cuts, even at the same sha
     defer for (roots) |r| gpa.free(r);
     try std.testing.expect(!std.mem.eql(u8, roots[0], roots[1]));
     try std.testing.expectEqualStrings(roots[0], roots[2]);
+}
+
+test "prepared key: the image bias gets its own folder; a text-only key keeps its name" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const digest: [32]u8 = @splat(3);
+    const base: Key = .{ .rank = 1, .world = 2, .o_groups = 8, .blocks = &.{ 0, 1 }, .dspark = false };
+    var with = base;
+    with.image_bias = true;
+    var off_explicit = base;
+    off_explicit.image_bias = false;
+    var c0 = try Cache.open(a, io, "/nonexistent-prepared", digest, base, false, false);
+    defer c0.deinit();
+    var c1 = try Cache.open(a, io, "/nonexistent-prepared", digest, with, false, false);
+    defer c1.deinit();
+    var c2 = try Cache.open(a, io, "/nonexistent-prepared", digest, off_explicit, false, false);
+    defer c2.deinit();
+    try std.testing.expect(!std.mem.eql(u8, c0.root, c1.root));
+    try std.testing.expectEqualStrings(c0.root, c2.root);
 }

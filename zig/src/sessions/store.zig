@@ -477,7 +477,10 @@ pub const Store = struct {
     const Chat = struct { leaf: u32, recency: u64 };
 
     fn chatLess(_: void, a: Chat, b: Chat) bool {
-        return a.recency < b.recency or (a.recency == b.recency and a.leaf < b.leaf);
+        // A shared prefix can give several chats the same recency. enforce
+        // visits leaves oldest first and std.mem.sort is stable, so preserve
+        // that order on a tie. A reused entry id says nothing about age.
+        return a.recency < b.recency;
     }
 
     /// A chat is live while a slot maps its leaf's first page.

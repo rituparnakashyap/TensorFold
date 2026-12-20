@@ -33,7 +33,8 @@ pub const Rounds = struct {
     pub const Wait = @import("wait_reason.zig").Wait;
     pub const Verdict = union(enum) { admit, wait: Wait, skip: Wait, refuse };
     pub const Piece = struct { key: usize, start: u64, end: u64, save: bool, run: bool = true };
-    pub const Ask = struct { key: usize, prompt: []const u32, max_tokens: u32, submitted_s: f64 };
+    /// `images` and `cache_key`: the request's (an image prompt's session identity, as its stream's target sees it).
+    pub const Ask = struct { key: usize, prompt: []const u32, images: []const api.Image = &.{}, cache_key: []const u32 = &.{}, max_tokens: u32, submitted_s: f64 };
 
     pub const VTable = struct {
         /// An admission pass starts (a lane is free and requests wait).
@@ -58,6 +59,7 @@ pub const Rounds = struct {
 pub const Proposers = struct {
     ctx: *anyopaque,
     make: *const fn (ctx: *anyopaque, gpa: Allocator, prompt: []const u32, eos: []const u32) anyerror!lanes.proposer.Proposer,
+    make_with_prediction: ?*const fn (ctx: *anyopaque, gpa: Allocator, prompt: []const u32, prediction: []const u32, eos: []const u32) anyerror!lanes.proposer.Proposer = null,
     free: *const fn (ctx: *anyopaque, p: lanes.proposer.Proposer) void,
 };
 
@@ -79,7 +81,7 @@ fn round(h: *LaneHost, rd: Rounds) bool {
         while (i < h.queued.items.len and free > 0 and !pressure.holds(h)) {
             const job = h.queued.items[i];
             var why: []const u8 = "";
-            const v = rd.vtable.admit(rd.ctx, .{ .key = @intFromPtr(job), .prompt = job.request.prompt, .max_tokens = job.request.max_tokens, .submitted_s = seconds(job.submitted) }, &why);
+            const v = rd.vtable.admit(rd.ctx, .{ .key = @intFromPtr(job), .prompt = job.request.prompt, .images = job.request.images, .cache_key = job.request.cache_key, .max_tokens = job.request.max_tokens, .submitted_s = seconds(job.submitted) }, &why);
             switch (v) {
                 .admit => {
                     if (h.admitted.append(h.gpa, job)) |_| {} else |_| break;
