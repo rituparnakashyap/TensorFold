@@ -1090,7 +1090,7 @@ dsv41_image_merge(const unsigned short* __restrict__ pi, const unsigned short* _
     for (int j = threadIdx.x; j < n4; j += blockDim.x) d4[j] = s4[j];
 }
 
-// Local 0114 (expert counters, TF_DSV41_EXPERT_COUNTS): a layer's routed-expert usage, added to u64 counters.
+// Local 0114 (expert counters, TF_MOE_EXPERT_USAGE_METRICS): a layer's routed-expert usage, added to u64 counters.
 // tok[e] += 1 for every routed pick of expert e (slots < K, ids 0..E-1: the shared slot K holds E, a pruned slot E+1);
 // step[e] += 1 once for each expert in the step's unique set uids[0..*ucount) (null for prefill). On rank 0 the
 // counters live in mapped host memory that a host thread reads, hence system-scope atomics.

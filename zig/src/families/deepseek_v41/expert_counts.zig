@@ -1,4 +1,4 @@
-//! Local 0114: routed-expert usage counters (TF_DSV41_EXPERT_COUNTS=1), for an expert heat map.
+//! Local 0114: routed-expert usage counters (TF_MOE_EXPERT_USAGE_METRICS=1), for an expert heat map.
 //!
 //! Every backbone MoE layer adds its routed picks to u64 counters in the persistent role "s.xcount", laid out as
 //! three regions of [layers][stride] counters:

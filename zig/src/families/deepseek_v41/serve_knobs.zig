@@ -120,9 +120,9 @@ pub fn floatLinear(get: Get) !bool {
     return @import("sys").environment.value(bool, "TF_DSV41_FLOAT_LINEAR", get("TF_DSV41_FLOAT_LINEAR"), false);
 }
 
-/// local 0114, TF_DSV41_EXPERT_COUNTS=1: routed-expert counters on, published on rank 0's /metrics; default off.
+/// local 0114, TF_MOE_EXPERT_USAGE_METRICS=1: routed-expert counters on, published on rank 0's /metrics; default off.
 pub fn expertCounts(get: Get) !bool {
-    return @import("sys").environment.value(bool, "TF_DSV41_EXPERT_COUNTS", get("TF_DSV41_EXPERT_COUNTS"), false);
+    return @import("sys").environment.value(bool, "TF_MOE_EXPERT_USAGE_METRICS", get("TF_MOE_EXPERT_USAGE_METRICS"), false);
 }
 
 /// TF_DSV41_ROUTER_GROUP_ROT=1: histogram grouping + input rotation, default off.

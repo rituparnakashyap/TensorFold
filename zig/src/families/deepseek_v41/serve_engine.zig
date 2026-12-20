@@ -210,7 +210,7 @@ pub const Served = struct {
             }
         } else std.log.info("dsv41 rounds: whole prompts at admission (TF_DSV41_PREFILL_PIECES=1: the reference server's pieces between decode rounds)", .{});
         logStartup(m, if (s.sched) |sh| sh.p.s.floor != null else false);
-        // local 0114 (TF_DSV41_EXPERT_COUNTS=1): rank 0's expert counters on /metrics, read from host memory
+        // local 0114 (TF_MOE_EXPERT_USAGE_METRICS=1): rank 0's expert counters on /metrics, read from host memory
         if (m.xcount) |h| s.host.expert_usage = .{ .ctx = h, .read = @import("expert_counts.zig").Host.read };
         s.lookup = null;
         const pred_on = try @import("sys").environment.read(bool, "TF_DSV41_PREDICTION", false);

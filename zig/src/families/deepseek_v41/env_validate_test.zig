@@ -50,8 +50,8 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
         counts[@backingInt(group(r))] += 1;
     };
-    // 126 switches: the recipe v1.5.0 patches already add one past upstream's 124; local 0114 adds TF_DSV41_EXPERT_COUNTS
-    try t.expectEqual([4]usize{ 126, 75, 45, 54 }, counts);
+    // 125 switches: the recipe v1.5.0 patches add one past upstream's 124 (TF_MOE_EXPERT_USAGE_METRICS is a common rule)
+    try t.expectEqual([4]usize{ 125, 75, 45, 54 }, counts);
     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
 }
 
