@@ -196,6 +196,7 @@ fn scrape(srv: *Server, out: *std.Io.Writer.Allocating, snap: api.load_ledger.Sn
         } else srv.metrics.renderParked(srv.io, &out.writer, parkedView(snap, status, stub)) catch return false;
         @import("peer_metrics.zig").write(&out.writer, status) catch return false;
         @import("metrics.zig").renderStalls(&out.writer, status) catch return false;
+        m.writeExpertUsage(srv, &out.writer) catch return false; // under the manager lock: an unload frees the counters
     } else {
         var status: api.Status = .{};
         var streams: [512]u32 = undefined;
@@ -206,6 +207,7 @@ fn scrape(srv: *Server, out: *std.Io.Writer.Allocating, snap: api.load_ledger.Sn
         } else srv.metrics.renderParked(srv.io, &out.writer, parkedView(snap, status, false)) catch return false;
         @import("peer_metrics.zig").write(&out.writer, status) catch return false;
         @import("metrics.zig").renderStalls(&out.writer, status) catch return false;
+        if (srv.engine.expertUsage()) |u| @import("metrics.zig").renderExpertUsage(&out.writer, u) catch return false;
     }
     const name = if (srv.switch_state) |sw| if (sw.gen) |g| g.name else srv.config.served_name else srv.config.served_name;
     @import("load_metrics.zig").render(&out.writer, snap, .{ .model = name, .backend = srv.config.identity.backend, .version = srv.config.identity.version }) catch return false;

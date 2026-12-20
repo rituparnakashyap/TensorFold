@@ -120,6 +120,8 @@ pub const Options = struct {
     short_idx_skip: bool = true,
     /// decode knob set (same bits): ATTN_SPLIT, ATTN_ROPE, MHC_TAIL, MHC_DEFER, RG_PRUNE, PRUNE_KIT, MOE_BF16, RMS_FOLD
     r1: bool = false,
+    /// local 0114, TF_DSV41_EXPERT_COUNTS=1: count each backbone layer's routed experts into "s.xcount" (default off).
+    expert_counts: bool = false,
     /// TF_DSV41_ROUTER_GROUP_ROT: wide grouping and expert input rotation in one launch (default off).
     router_group_rot: bool = false,
     /// TF_DSV41_X3LD_EPI: decode x3ld + epilogues as two fused launches (ticket words "s.ex.epi" / "s.dx.epi")

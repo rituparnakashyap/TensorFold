@@ -169,6 +169,11 @@ pub fn glueFn(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!vo
         try k.castBf16(try r.tensorAddr(part), half, n);
         return f.comm.allGather(half, try r.tensorAddr(c.args[1].arg.t), n, .bf16, s);
     }
+    if (std.mem.eql(u8, step, "expert_count")) {
+        // local 0114: [pick, uids, ucount, tok, step, K, E] (expert_counts.zig emits it)
+        const pick = c.args[0].arg.t;
+        return k.expertCount(try r.tensorAddr(pick), @intCast(pick.shape[0]), @intCast(pick.shape[1]), @intCast(c.args[5].arg.i), @intCast(c.args[6].arg.i), try r.tensorAddr(c.args[1].arg.t), try r.tensorAddr(c.args[2].arg.t), try r.tensorAddr(c.args[3].arg.t), try r.tensorAddr(c.args[4].arg.t));
+    }
     if (std.mem.eql(u8, step, "kit_weights"))
         return k.kitWeights(try r.tensorAddr(c.args[0].arg.t), try r.tensorAddr(c.args[1].arg.t), numel(c.args[0].arg.t));
     if (std.mem.eql(u8, step, "kit_logits")) return k.kitLogits(try r.tensorAddr(c.args[0].arg.t), numel(c.args[0].arg.t));

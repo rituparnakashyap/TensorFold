@@ -519,6 +519,40 @@ test "metrics count interior states in retained occupancy as well as restored to
     }
 }
 
+/// A MoE engine's routed-expert counters, only when its backend publishes them (dense models never do): one series a
+/// (layer, expert) that has counted at least once, so an unused expert costs no series.
+pub fn renderExpertUsage(w: *std.Io.Writer, u: api.ExpertUsage) !void {
+    try expertFamily(w, "expert_decode_tokens_total", "Routed picks of each expert by decode tokens (verified drafts included), by MoE layer.", u, u.decode_tokens);
+    if (u.decode_steps) |c| try expertFamily(w, "expert_decode_steps_total", "Decode steps whose unique expert set held this expert (the experts a step had to read), by MoE layer.", u, c);
+    if (u.prefill_tokens) |c| try expertFamily(w, "expert_prefill_tokens_total", "Routed picks of each expert by prompt tokens, by MoE layer.", u, c);
+}
+
+fn expertFamily(w: *std.Io.Writer, name: []const u8, help: []const u8, u: api.ExpertUsage, c: []const u64) !void {
+    const n = @as(usize, u.layers) * u.experts;
+    if (c.len < n) return error.ShortExpertCounters;
+    try family(w, name, "counter", help);
+    for (0..u.layers) |L| for (0..u.experts) |x| {
+        const v = @atomicLoad(u64, &c[L * u.experts + x], .monotonic);
+        if (v != 0) try w.print("{s}{s}{{layer=\"{d}\",expert=\"{d}\"}} {d}\n", .{ prefix, name, L, x, v });
+    };
+}
+
+test "metrics: expert counters render one counter series a used (layer, expert), none for zeros" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    const dec = [_]u64{ 0, 0, 5, 7, 0, 0 };
+    const steps = [_]u64{ 0, 0, 0, 0, 1, 0 };
+    try renderExpertUsage(&out.writer, .{ .layers = 2, .experts = 3, .decode_tokens = &dec, .decode_steps = &steps });
+    const s = out.written();
+    try std.testing.expect(std.mem.indexOf(u8, s, "# TYPE tensorfold:expert_decode_tokens_total counter\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, s, "tensorfold:expert_decode_tokens_total{layer=\"0\",expert=\"2\"} 5\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, s, "tensorfold:expert_decode_tokens_total{layer=\"1\",expert=\"0\"} 7\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, s, "tensorfold:expert_decode_steps_total{layer=\"1\",expert=\"1\"} 1\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, s, "expert_prefill_tokens_total") == null);
+    try std.testing.expectEqual(@as(usize, 7), std.mem.count(u8, s, "\n")); // 2 families x (HELP + TYPE) + 3 series
+    try std.testing.expectError(error.ShortExpertCounters, renderExpertUsage(&out.writer, .{ .layers = 2, .experts = 3, .decode_tokens = dec[0..4] }));
+}
+
 /// --stall-seconds' episode count, only while the sentinel is on: a stalled engine's scrape still carries it.
 pub fn renderStalls(w: *std.Io.Writer, status: api.Status) !void {
     if (status.engine_stalls_total) |n| try gauge(w, "engine_stalls_total", "counter", "Engine rounds that stayed open past --stall-seconds.", n);
