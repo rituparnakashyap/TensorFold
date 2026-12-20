@@ -62,7 +62,7 @@ pub fn operators(f: dk.ops.Functions) void {
         "ds_markov_scores_full", "ds_markov_pack_fp8",   "ds_markov_scores_full_fp8",
         "vision_fill",           "image_keep",           "image_split",
         "image_merge",           "ds_compact_final",     "iota_vis",
-        "expert_count", // local 0114
+        "expert_count", // local 0119
     }) |name| if (@field(f, name)) |fun| {
         note(fun, 256, 0, 1);
     };

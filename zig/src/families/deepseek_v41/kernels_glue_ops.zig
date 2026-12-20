@@ -57,7 +57,7 @@ pub fn kitWeights(o: Ops, x: u64, y: u64, n: usize) !void {
     try o.glueGo(.kit_weights, n, &a);
 }
 
-/// local 0114: a layer's routed-expert counters (glue.cu dsv41_expert_count); `uids`/`ucount`/`step` 0: prefill (tokens only).
+/// local 0119: a layer's routed-expert counters (glue.cu dsv41_expert_count); `uids`/`ucount`/`step` 0: prefill (tokens only).
 pub fn expertCount(o: Ops, pick: u64, rows: usize, slots: usize, K: usize, E: usize, uids: u64, ucount: u64, tok: u64, step: u64) !void {
     const f = o.f.expert_count orelse return error.Unsupported;
     if (rows == 0 or tok == 0) return;

@@ -130,7 +130,7 @@ pub const Model = struct {
     grammar: ?*gg.Masks = null,
     /// TF_DSV41_L2PF (l2pf.zig): the filled prefetch tables and the runner's side stream
     l2pf: ?*l2pf_mod.L2pf = null,
-    /// local 0114 (TF_MOE_EXPERT_USAGE_METRICS): rank 0's routed-expert counters in mapped host memory
+    /// local 0119 (TF_MOE_EXPERT_USAGE_METRICS): rank 0's routed-expert counters in mapped host memory
     xcount: ?*@import("expert_counts.zig").Host = null,
 
     /// The served engine's DSpark pass: several slots' (slot_pass), else the one-slot pass; null without drafts.
@@ -403,7 +403,7 @@ pub const Model = struct {
             _ = try forms_inplace.bind(gpa, &m.runner, &m.weights, if (ws.*) |*w| &.{ &bp, w } else &.{&bp});
         }
         tr.plan(bp.totals());
-        // local 0114: rank 0's expert counters in mapped host memory (the other ranks' are plain persistent buffers)
+        // local 0119: rank 0's expert counters in mapped host memory (the other ranks' are plain persistent buffers)
         if (m.f.opts.expert_counts and m.rank() == 0 and bp.sizes.contains(@import("expert_counts.zig").role))
             m.xcount = try @import("expert_counts.zig").Host.bind(gpa, &m.driver, &m.runner, &m.cfg);
         try m.runner.bind(&bp);

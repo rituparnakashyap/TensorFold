@@ -1,4 +1,4 @@
-//! Local 0114: the expert-counter step is emitted only when asked for, once per backbone MoE layer, at its layer's
+//! Local 0119: the expert-counter step is emitted only when asked for, once per backbone MoE layer, at its layer's
 //! counters; DSpark layers never count; the Prometheus text is exact.
 const std = @import("std");
 const t = std.testing;

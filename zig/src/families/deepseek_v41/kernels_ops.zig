@@ -60,7 +60,7 @@ pub const Functions = struct {
     glue: [10]cuda.Function, // glue.syms order
     /// glue.cu's DSpark candidates (TF_DSV41_DRAFT_GRAPHS); null in a fatbin built before it (the host's candidates)
     ds_cands: ?cuda.Function = null,
-    /// local 0114: glue.cu's routed-expert counters (TF_MOE_EXPERT_USAGE_METRICS); optional, as ds_cands
+    /// local 0119: glue.cu's routed-expert counters (TF_MOE_EXPERT_USAGE_METRICS); optional, as ds_cands
     expert_count: ?cuda.Function = null,
     /// glue.cu's parallel 2-stage DSpark candidates (bit-identical to ds_cands)
     ds_cands_part: ?cuda.Function = null,
