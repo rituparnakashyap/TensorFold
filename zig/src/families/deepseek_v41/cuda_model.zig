@@ -130,7 +130,7 @@ pub const Model = struct {
     grammar: ?*gg.Masks = null,
     /// TF_DSV41_L2PF (l2pf.zig): the filled prefetch tables and the runner's side stream
     l2pf: ?*l2pf_mod.L2pf = null,
-    /// local 0114 (TF_DSV41_EXPERT_COUNTS): rank 0's routed-expert counters in mapped host memory
+    /// local 0114 (TF_MOE_EXPERT_USAGE_METRICS): rank 0's routed-expert counters in mapped host memory
     xcount: ?*@import("expert_counts.zig").Host = null,
 
     /// The served engine's DSpark pass: several slots' (slot_pass), else the one-slot pass; null without drafts.

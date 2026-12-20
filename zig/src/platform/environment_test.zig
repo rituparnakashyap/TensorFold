@@ -39,6 +39,8 @@ test "environment: every strict reader refuses bad text before opening a model, 
 const valid_cases = @import("environment_valid_cases.zig").valid;
 const valid = valid_cases ++ [_]@TypeOf(valid_cases[0]){
     .{ .name = "TF_QWEN4_METAL_PROJECTION", .raw = "scalar", .n = 0 },
+    .{ .name = "TF_MOE_EXPERT_USAGE_METRICS", .raw = "0", .n = 0 },
+    .{ .name = "TF_MOE_EXPERT_USAGE_METRICS", .raw = "1", .n = 1 },
 };
 
 /// An environment whose carveout flag and source are set by the test, for the settings a source owns.
