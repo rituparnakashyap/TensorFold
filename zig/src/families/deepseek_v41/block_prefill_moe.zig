@@ -91,6 +91,7 @@ pub fn moeRows(s: *Seg, L: u32, n: i64, x: Arg, comptime bias: []const u8, part:
             last.args = more;
         } else if (e.o.r1_sig) try e.appendLast(&.{.{ .list = &.{} }});
     }
+    if (e.o.expert_counts and e.cfg.isBackbone(L)) try @import("expert_counts.zig").emit(e, L, pick, ex.topk, ex.count, .prefill, null, null);
     // the kit's fp16 weights, the shared slot masked, the routed slots' contiguous copies
     const rs: i64 = if (n == 1) slots else topk;
     const pk = try e.view(.{ .buf = "L.gm.pick" }, .i32, &.{ n, topk }, &.{ rs, 1 }, 0);

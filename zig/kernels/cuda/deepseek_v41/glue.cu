@@ -1090,4 +1090,24 @@ dsv41_image_merge(const unsigned short* __restrict__ pi, const unsigned short* _
     for (int j = threadIdx.x; j < n4; j += blockDim.x) d4[j] = s4[j];
 }
 
+// Local 0114 (expert counters, TF_DSV41_EXPERT_COUNTS): a layer's routed-expert usage, added to u64 counters.
+// tok[e] += 1 for every routed pick of expert e (slots < K, ids 0..E-1: the shared slot K holds E, a pruned slot E+1);
+// step[e] += 1 once for each expert in the step's unique set uids[0..*ucount) (null for prefill). On rank 0 the
+// counters live in mapped host memory that a host thread reads, hence system-scope atomics.
+extern "C" __global__ void __launch_bounds__(256)
+    dsv41_expert_count(const int* __restrict__ pick, int rows, int slots, int K, int E, const int* __restrict__ uids,
+                       const int* __restrict__ ucount, unsigned long long* tok, unsigned long long* step) {
+    const int n = rows * K;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        const int e = pick[(long long)(i / K) * slots + (i % K)];
+        if (e >= 0 && e < E) atomicAdd_system(tok + e, 1ull);
+    }
+    if (step == nullptr || uids == nullptr || ucount == nullptr) return;
+    const int m = *ucount;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < m; i += gridDim.x * blockDim.x) {
+        const int e = uids[i];
+        if (e >= 0 && e < E) atomicAdd_system(step + e, 1ull);
+    }
+}
+
 }  // namespace dsv41_glue

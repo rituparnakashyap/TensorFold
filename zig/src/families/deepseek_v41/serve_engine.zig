@@ -99,7 +99,6 @@ pub const Served = struct {
     sched: ?*sched_host.SchedHost = null,
     /// TF_DSV41_LOOKUP_PLAN=1 (draft/lookup.zig): priced lookup drafts for each request's copies
     lookup: ?*lookup.Planner = null,
-
     /// Rank 0's engine over a loaded model (`drafts`: DSpark's pass, else serial windows through the same lanes).
     pub fn open(gpa: Allocator, io: std.Io, dir: []const u8, assets: []const u8, drafts: bool, context: ?i64, prompt_cache_gib: ?f64) !*Served {
         return openBound(gpa, io, dir, assets, drafts, context, prompt_cache_gib, null);
@@ -211,6 +210,8 @@ pub const Served = struct {
             }
         } else std.log.info("dsv41 rounds: whole prompts at admission (TF_DSV41_PREFILL_PIECES=1: the reference server's pieces between decode rounds)", .{});
         logStartup(m, if (s.sched) |sh| sh.p.s.floor != null else false);
+        // local 0114 (TF_DSV41_EXPERT_COUNTS=1): rank 0's expert counters on /metrics, read from host memory
+        if (m.xcount) |h| s.host.expert_usage = .{ .ctx = h, .read = @import("expert_counts.zig").Host.read };
         s.lookup = null;
         const pred_on = try @import("sys").environment.read(bool, "TF_DSV41_PREDICTION", false);
         const pred_max = try @import("sys").environment.read(u32, "TF_DSV41_PREDICTION_MAX", 65536);
@@ -462,8 +463,8 @@ pub const Recorder = struct {
         r.gpa.destroy(x);
     }
 
-    const plain_vtable: api.Engine.VTable = .{ .info = info, .submit = submit, .cancel = cancel, .status = status, .memory = memory };
-    const stall_vtable: api.Engine.VTable = .{ .info = info, .submit = submit, .cancel = cancel, .status = status, .memory = memory, .configure_stall = configureStall };
+    const plain_vtable: api.Engine.VTable = .{ .info = info, .submit = submit, .cancel = cancel, .status = status, .memory = memory, .expert_usage = expertUsage };
+    const stall_vtable: api.Engine.VTable = .{ .info = info, .submit = submit, .cancel = cancel, .status = status, .memory = memory, .configure_stall = configureStall, .expert_usage = expertUsage };
 
     pub fn engine(r: *Recorder) api.Engine {
         if (r.path == null) return r.inner;
@@ -484,6 +485,9 @@ pub const Recorder = struct {
     }
     fn memory(ctx: *anyopaque, reset_peak: bool) ?api.Memory {
         return self(ctx).inner.memory(reset_peak);
+    }
+    fn expertUsage(ctx: *anyopaque) ?api.ExpertUsage {
+        return self(ctx).inner.expertUsage();
     }
 
     fn configureStall(ctx: *anyopaque, config: api.stall.Config) !void {

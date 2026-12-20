@@ -114,6 +114,14 @@ pub const Manager = struct {
     }
 
     /// The resident engine's memory read under the manager's lock; parked: null (the stub holds no weights).
+    /// A MoE engine's expert counters written while unload is excluded (the counters live in the engine's memory).
+    pub fn writeExpertUsage(m: *Manager, srv: *server_mod.Server, w: *std.Io.Writer) !void {
+        m.mutex.lockUncancelable(m.io);
+        defer m.mutex.unlock(m.io);
+        if (m.parked) return;
+        if (srv.engine.expertUsage()) |u| try @import("metrics.zig").renderExpertUsage(w, u);
+    }
+
     pub fn readMemory(m: *Manager, srv: *server_mod.Server, reset_peak: bool) ?api.Memory {
         m.mutex.lockUncancelable(m.io);
         defer m.mutex.unlock(m.io);

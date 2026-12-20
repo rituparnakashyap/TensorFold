@@ -272,6 +272,7 @@ pub fn moe(e: *E, L: u32) !void {
         .{ .i = Et },
     });
     if (group_rot) try e.appendLast(&.{ uids, ucount, members });
+    if (e.o.expert_counts and backbone) try @import("expert_counts.zig").emit(e, L, pick, ex.topk, ex.count, .decode, uids, ucount);
     const r = e.w.experts.get(L) orelse return error.NoWidth;
     const gu = try block.k2Range(r[0][0], r[0][1]);
     const dn = try block.k2Range(r[1][0], r[1][1]);

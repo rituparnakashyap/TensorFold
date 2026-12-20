@@ -70,6 +70,7 @@ pub const LaneHost = struct {
     fsr: ?@import("engine_status.zig").FsrSource = null, // the backend's SSD-expert cache counts; null: Status.fsr stays null
     frame_key: ?*const fn (images: []const api.Image) u32 = null, // a family's image frame (0: text's), in the cache key
     memory: ?api.MemorySource = null, // the backend's memory counts; null: Engine.memory reports none
+    expert_usage: ?api.ExpertUsageSource = null, // a MoE backend's routed-expert counters; null: no expert families on /metrics
     explain: ?api.Explain = null, // the backend's words for a request it refuses; null: the error's name
     learner: ?api.Learner = null, // the family's Sliding Weights learner; null: learn requests are refused
     folded_memory: ?api.MemoryController = null, // Folded Memory Weights v3 controller (engine thread only)
@@ -186,6 +187,7 @@ pub const LaneHost = struct {
         .cancel = cancelFn,
         .status = status.read,
         .memory = memoryFn,
+        .expert_usage = expertUsageFn,
         .keepalive = keepaliveFn,
         .learn = learn.submit,
         .recall = recalls.attach,
@@ -255,6 +257,11 @@ pub const LaneHost = struct {
         defer h.mutex.unlock(h.io);
         h.cancels.append(h.gpa, id) catch {};
         h.wake.signal(h.io);
+    }
+
+    fn expertUsageFn(ctx: *anyopaque) ?api.ExpertUsage {
+        const source = self(ctx).expert_usage orelse return null;
+        return source.read(source.ctx);
     }
 
     fn memoryFn(ctx: *anyopaque, reset_peak: bool) ?api.Memory {

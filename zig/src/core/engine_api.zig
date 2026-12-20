@@ -275,6 +275,8 @@ pub const Explain = struct { ctx: ?*anyopaque = null, text: *const fn (ctx: ?*an
 pub const HealthSource = @import("engine_status.zig").HealthSource;
 pub const Memory = @import("engine_status.zig").Memory;
 pub const MemorySource = @import("engine_status.zig").MemorySource;
+pub const ExpertUsage = @import("engine_status.zig").ExpertUsage;
+pub const ExpertUsageSource = @import("engine_status.zig").ExpertUsageSource;
 pub const Status = @import("engine_status.zig").Status;
 pub const retained_backing = &@import("engine_status.zig").retained_backing;
 
@@ -353,6 +355,8 @@ pub const Engine = struct {
         /// TensorFold Myelin live telemetry and control API when opened with --myelin; null otherwise.
         myelin: ?*const fn (ctx: *anyopaque) ?MyelinApi = null,
         configure_stall: ?*const fn (*anyopaque, stall.Config) anyerror!void = null, // --stall-seconds, once after open; null: refused
+        /// A MoE engine's routed-expert counters for /metrics (live host views, no GPU work); null: none.
+        expert_usage: ?*const fn (ctx: *anyopaque) ?ExpertUsage = null,
     };
     pub fn info(e: Engine) Info {
         var out = e.vtable.info(e.ctx);
@@ -399,6 +403,11 @@ pub const Engine = struct {
     }
     pub fn memory(e: Engine, reset_peak: bool) ?Memory {
         return e.vtable.memory(e.ctx, reset_peak);
+    }
+    /// A MoE engine's routed-expert counters, or null (dense models, counters off, engines without the hook).
+    pub fn expertUsage(e: Engine) ?ExpertUsage {
+        const f = e.vtable.expert_usage orelse return null;
+        return f(e.ctx);
     }
     /// The engine's queue as a keepalive target, or null when the backend is not Metal.
     pub fn keepaliveTarget(e: Engine) ?keepalive.Target {

@@ -60,6 +60,8 @@ pub const Functions = struct {
     glue: [10]cuda.Function, // glue.syms order
     /// glue.cu's DSpark candidates (TF_DSV41_DRAFT_GRAPHS); null in a fatbin built before it (the host's candidates)
     ds_cands: ?cuda.Function = null,
+    /// local 0114: glue.cu's routed-expert counters (TF_DSV41_EXPERT_COUNTS); optional, as ds_cands
+    expert_count: ?cuda.Function = null,
     /// glue.cu's parallel 2-stage DSpark candidates (bit-identical to ds_cands)
     ds_cands_part: ?cuda.Function = null,
     ds_cands_part_anchor: ?cuda.Function = null,
@@ -162,6 +164,7 @@ pub const Functions = struct {
         f.kv_hist = kvsplit.histFns(m_kv) catch null;
         inline for (glue.syms, 0..) |name, i| f.glue[i] = try m_glue.function(name);
         f.ds_cands = m_glue.function(glue.ds_cands_sym) catch null;
+        f.expert_count = m_glue.function("dsv41_expert_count") catch null;
         f.ds_cands_part = m_glue.function("dsv41_ds_cands_part") catch null;
         f.ds_cands_part_anchor = m_glue.function("dsv41_ds_cands_part_anchor") catch null;
         f.ds_markov_anchor_scores = m_glue.function("dsv41_ds_markov_anchor_scores") catch null;
@@ -831,6 +834,7 @@ pub const Ops = struct {
     pub const embedSum = glue_ops.embedSum;
     pub const castBf16 = glue_ops.castBf16;
     pub const kitWeights = glue_ops.kitWeights;
+    pub const expertCount = glue_ops.expertCount;
     pub const kitLogits = glue_ops.kitLogits;
     pub const positions = glue_ops.positions;
     pub const dsCandidates = glue_ops.dsCandidates;

@@ -18,6 +18,25 @@ pub const FsrSource = struct {
     read: *const fn (*anyopaque) ?Status.FsrCache,
 };
 
+/// A MoE backend's routed-expert usage: counters that only grow, [layers][experts] row-major, live views the
+/// backend keeps in host memory. Read from HTTP threads with plain atomic loads: no GPU work, no copy.
+pub const ExpertUsage = struct {
+    layers: u32,
+    experts: u32,
+    /// one per routed pick while decoding (drafts that were verified included)
+    decode_tokens: []const u64,
+    /// once per decode step for each expert in that step's unique set; null when the backend does not count it
+    decode_steps: ?[]const u64 = null,
+    /// one per routed pick of a prompt pass; null when the backend does not count it
+    prefill_tokens: ?[]const u64 = null,
+};
+
+/// A MoE backend's expert counters for LaneHost; null read: none published (counters off or a dense model).
+pub const ExpertUsageSource = struct {
+    ctx: *anyopaque,
+    read: *const fn (*anyopaque) ?ExpertUsage,
+};
+
 pub const Memory = struct { active: u64 = 0, cache: u64 = 0, peak: u64 = 0, pinned: u64 = 0, limit: ?u64 = null };
 
 /// A backend's own memory counts for LaneHost; read from HTTP threads, so it must not touch the GPU.
